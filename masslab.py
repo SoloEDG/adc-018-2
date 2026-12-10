@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import random
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parent
@@ -73,7 +74,9 @@ def validate(obj):
     return obj
 
 
-class Reader:
+class LineFramer:
+    """Split a byte stream into newline-terminated frames at arbitrary UTF-8 cuts."""
+
     def __init__(self, limit=4*1024*1024):
         self.buffer=bytearray()
         self.offset=0
@@ -82,9 +85,9 @@ class Reader:
 
     def feed(self, data, final=False):
         if self.failed:
-            raise ValueError("reader already failed")
+            raise ValueError("framer already failed")
         self.buffer.extend(data)
-        result=[]
+        frames=[]
         try:
             while b"\n" in self.buffer:
                 end=self.buffer.index(10)
@@ -95,14 +98,32 @@ class Reader:
                 here=self.offset
                 self.offset+=end+1
                 if raw.strip():
-                    try:
-                        result.append(validate(json.loads(raw.decode("utf-8"),object_pairs_hook=_object)))
-                    except (ValueError,UnicodeError) as error:
-                        raise ValueError("byte %d: %s"%(here,error)) from error
+                    frames.append((here,raw))
             if len(self.buffer)>self.limit:
                 raise ValueError("record too large")
             if final and self.buffer:
                 raise ValueError("truncated record at byte %d"%self.offset)
+        except Exception:
+            self.failed=True
+            raise
+        return frames
+
+
+class Reader:
+    def __init__(self, limit=4*1024*1024):
+        self.framer=LineFramer(limit)
+        self.failed=False
+
+    def feed(self, data, final=False):
+        if self.failed:
+            raise ValueError("reader already failed")
+        result=[]
+        try:
+            for here, raw in self.framer.feed(data, final):
+                try:
+                    result.append(validate(json.loads(raw.decode("utf-8"),object_pairs_hook=_object)))
+                except (ValueError,UnicodeError) as error:
+                    raise ValueError("byte %d: %s"%(here,error)) from error
         except Exception:
             self.failed=True
             raise
@@ -179,17 +200,34 @@ def fixture(n=16,m=12,seed=18):
 
 def main():
     parser=argparse.ArgumentParser()
-    parser.add_argument("command",choices=["fixture","solve","train","report"])
+    parser.add_argument("command",choices=["fixture","solve","train","report","import","htrain"])
     parser.add_argument("path",nargs="?")
     parser.add_argument("--chunk",type=int,default=4096)
     parser.add_argument("--workers",type=int,default=1)
     parser.add_argument("--model")
     parser.add_argument("--save")
+    parser.add_argument("--out")
     args=parser.parse_args()
     if args.chunk<1 or args.workers<1:
         parser.error("chunk and workers must be positive")
     if args.command=="fixture":
         print(json.dumps(fixture(),ensure_ascii=False))
+        return
+    if args.command in ("import","htrain"):
+        from hierarchy import hierarchy_records
+        batch=list(hierarchy_records(args.path,args.chunk))
+        if args.command=="import":
+            target=open(args.out,"w",encoding="utf-8") if args.out else sys.stdout
+            try:
+                for row in batch:
+                    target.write(json.dumps(row,ensure_ascii=False,allow_nan=False)+"\n")
+            finally:
+                if args.out: target.close()
+            return
+        model=json.loads(Path(args.model).read_text()) if args.model else dict(theta=0.,velocity=0.,iteration=0)
+        result=step(model,batch,args.workers)
+        if args.save: save(result,args.save)
+        print(json.dumps(result,ensure_ascii=False,allow_nan=False))
         return
     model=json.loads(Path(args.model).read_text()) if args.model else dict(theta=0.,velocity=0.,iteration=0)
     batch=list(records(args.path,args.chunk))
